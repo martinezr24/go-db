@@ -13,7 +13,7 @@ database system. The architecture follows standard design principles you have se
 * **Steal:** Dirty pages from an uncommitted transaction can be written to disk (to free up buffer space).
   This requires us to support **Undo** operations to revert these changes if the transaction aborts.
 * **No-Force:** Pages modified by a committed transaction are not forced to disk immediately. This requires us to
-  support **Redo** operations (in Lab 4) to recover durability after a crash.
+  support **Redo** operations (in Lab 4) to recover durability after a crash
 
 This lab involves three major components:
 
