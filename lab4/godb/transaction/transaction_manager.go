@@ -258,7 +258,38 @@ func (tm *TransactionManager) undoRecord(txn *TransactionContext, record storage
 //
 // Hint: You do not need to worry about this function until lab 4
 func (tm *TransactionManager) RestartTransactionForRecovery(txnId common.TransactionID) *TransactionContext {
-	panic("unimplemented")
+	tm.snapshotMu.RLock()
+	defer tm.snapshotMu.RUnlock()
+
+	if entry, ok := tm.activeTxns.Load(txnId); ok {
+		return entry.txn
+	}
+
+	txn := tm.txnPool.Get().(*TransactionContext)
+	txn.lm = tm.lockManager
+	if txn.logRecords == nil {
+		txn.logRecords = newLogRecordBuffer()
+	}
+	if txn.heldLocks == nil {
+		txn.heldLocks = make(map[DBLockTag]DBLockMode)
+	}
+	txn.Reset(txnId)
+	tm.activeTxns.Store(txnId, activeTxnEntry{
+		txn:        txn,
+		undoCursor: -1,
+	})
+	return txn
+}
+
+// EnsureNextTxnID advances the transaction ID counter to at least txnID.
+func (tm *TransactionManager) EnsureNextTxnID(txnID common.TransactionID) {
+	target := uint64(txnID)
+	for {
+		current := tm.nextTxnID.Load()
+		if current >= target || tm.nextTxnID.CompareAndSwap(current, target) {
+			return
+		}
+	}
 }
 
 // ATTEntry represents a snapshot of an active transaction for the Active Transaction Table (ATT).
