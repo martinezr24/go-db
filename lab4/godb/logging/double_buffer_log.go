@@ -27,6 +27,7 @@ type DoubleBufferLogManager struct {
 	flushing     bool
 	closed       bool
 	closeDone    chan struct{}
+	flushWake    chan struct{}
 	flushErr     error
 	closeErr     error
 	closeOnce    sync.Once
@@ -46,11 +47,12 @@ func NewDoubleBufferLogManager(logPath string) (*DoubleBufferLogManager, error) 
 
 	lm := &DoubleBufferLogManager{
 		file:         file,
-		front:        make([]byte, 0, logBufferSize),
-		back:         make([]byte, 0, logBufferSize),
+		front:        make([]byte, 0, 4096),
+		back:         make([]byte, 0, 4096),
 		nextLSN:      storage.LSN(info.Size()),
 		flushedUntil: storage.LSN(info.Size()),
 		closeDone:    make(chan struct{}),
+		flushWake:    make(chan struct{}, 1),
 	}
 	lm.cond = sync.NewCond(&lm.mu)
 	go lm.flushLoop()
@@ -73,54 +75,84 @@ func (lm *DoubleBufferLogManager) Append(record storage.LogRecord) (storage.LSN,
 		return 0, fmt.Errorf("cannot append an empty log record")
 	}
 
-	lsn := lm.nextLSN
-
 	if size > logBufferSize {
 		for lm.flushing || len(lm.front) != 0 || len(lm.back) != 0 {
 			if lm.closed {
 				return 0, fmt.Errorf("log manager is closed")
 			}
+			if lm.flushErr != nil {
+				return 0, lm.flushErr
+			}
 			lm.cond.Wait()
+		}
+		if lm.closed {
+			return 0, fmt.Errorf("log manager is closed")
 		}
 		if lm.flushErr != nil {
 			return 0, lm.flushErr
 		}
+		lsn := lm.nextLSN
 		buf := make([]byte, size)
 		record.WriteToLog(buf)
 		lm.back = buf
 		lm.backStart = lsn
 		lm.nextLSN += storage.LSN(size)
 		lm.cond.Broadcast()
+		select {
+		case lm.flushWake <- struct{}{}:
+		default:
+		}
 		return lsn, nil
 	}
 
-	for len(lm.front)+size > cap(lm.front) {
+	for len(lm.front)+size > logBufferSize {
+		if lm.closed {
+			return 0, fmt.Errorf("log manager is closed")
+		}
+		if lm.flushErr != nil {
+			return 0, lm.flushErr
+		}
 		if len(lm.back) == 0 {
 			lm.back = lm.front
 			lm.backStart = lm.frontStart
-			lm.front = make([]byte, 0, logBufferSize)
+			lm.front = make([]byte, 0, 4096)
 			lm.frontStart = lm.nextLSN
 			lm.cond.Broadcast()
+			select {
+			case lm.flushWake <- struct{}{}:
+			default:
+			}
 		} else {
 			lm.cond.Wait()
 			continue
 		}
 	}
 
+	if lm.closed {
+		return 0, fmt.Errorf("log manager is closed")
+	}
+	if lm.flushErr != nil {
+		return 0, lm.flushErr
+	}
+	lsn := lm.nextLSN
 	if len(lm.front) == 0 {
 		lm.frontStart = lsn
 	}
 	start := len(lm.front)
-	lm.front = lm.front[:start+size]
+	lm.front = append(lm.front, make([]byte, size)...)
 	record.WriteToLog(lm.front[start:])
 	lm.nextLSN += storage.LSN(size)
 
 	if len(lm.front) >= logBufferSize && len(lm.back) == 0 {
 		lm.back = lm.front
 		lm.backStart = lm.frontStart
-		lm.front = make([]byte, 0, logBufferSize)
+		lm.front = make([]byte, 0, 4096)
 		lm.frontStart = lm.nextLSN
 		lm.cond.Broadcast()
+		select {
+		case lm.flushWake <- struct{}{}:
+		default:
+		}
 	}
 	return lsn, nil
 }
@@ -129,7 +161,18 @@ func (lm *DoubleBufferLogManager) WaitUntilFlushed(lsn storage.LSN) error {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 
-	for lm.flushedUntil <= lsn && !lm.closed && lm.flushErr == nil {
+	for lm.flushedUntil <= lsn && lm.flushErr == nil {
+		if lm.closed && len(lm.front) == 0 && len(lm.back) == 0 && !lm.flushing {
+			return fmt.Errorf("log manager closed before LSN %d was flushed", lsn)
+		}
+		if len(lm.back) == 0 && len(lm.front) != 0 {
+			lm.back, lm.front = lm.front, make([]byte, 0, 4096)
+			lm.backStart = lm.frontStart
+		}
+		select {
+		case lm.flushWake <- struct{}{}:
+		default:
+		}
 		lm.cond.Wait()
 	}
 	return lm.flushErr
@@ -152,10 +195,14 @@ func (lm *DoubleBufferLogManager) Close() error {
 		if len(lm.back) == 0 {
 			lm.back = lm.front
 			lm.backStart = lm.frontStart
-			lm.front = make([]byte, 0, logBufferSize)
+			lm.front = make([]byte, 0, 4096)
 		}
 	}
 	lm.cond.Broadcast()
+	select {
+	case lm.flushWake <- struct{}{}:
+	default:
+	}
 	lm.mu.Unlock()
 
 	<-lm.closeDone
@@ -186,7 +233,7 @@ func (lm *DoubleBufferLogManager) flushLoop() {
 		if len(lm.back) != 0 {
 			pending := lm.back
 			pendingStart := lm.backStart
-			lm.back = make([]byte, 0, logBufferSize)
+			lm.back = make([]byte, 0, 4096)
 			lm.flushing = true
 			lm.mu.Unlock()
 
@@ -218,7 +265,7 @@ func (lm *DoubleBufferLogManager) flushLoop() {
 		if lm.closed && len(lm.front) != 0 {
 			lm.back = lm.front
 			lm.backStart = lm.frontStart
-			lm.front = make([]byte, 0, logBufferSize)
+			lm.front = make([]byte, 0, 4096)
 			lm.cond.Broadcast()
 			lm.mu.Unlock()
 			continue
@@ -244,11 +291,11 @@ func (lm *DoubleBufferLogManager) flushLoop() {
 			if !lm.closed && len(lm.back) == 0 && len(lm.front) != 0 {
 				lm.back = lm.front
 				lm.backStart = lm.frontStart
-				lm.front = make([]byte, 0, logBufferSize)
+				lm.front = make([]byte, 0, 4096)
 				lm.cond.Broadcast()
 			}
 			lm.mu.Unlock()
-		case <-time.After(time.Millisecond):
+		case <-lm.flushWake:
 		}
 	}
 }
